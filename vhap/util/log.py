@@ -6,15 +6,17 @@
 # is strictly prohibited.
 #
 
+# Modified to scope logging resources to a single tracking run.
+# Based on VHAP (https://github.com/ShenhanQian/VHAP), CC BY-NC-SA 4.0.
 
 import logging
 import sys
+from contextlib import ExitStack
 from datetime import datetime
-import atexit
 from pathlib import Path
 
 
-def _colored(msg, color):
+def _colored(msg: str, color: str) -> str:
     colors = {'red': '\033[91m', 'green': '\033[92m', 'yellow': '\033[93m', 'normal': '\033[0m'}
     return colors[color] + msg + colors["normal"]
 
@@ -25,7 +27,7 @@ class ColorFormatter(logging.Formatter):
     Inspired by https://github.com/facebookresearch/detectron2
     """
 
-    def formatMessage(self, record):
+    def formatMessage(self, record: logging.LogRecord) -> str:
         """
         Print warnings yellow and errors red
         :param record:
@@ -41,7 +43,14 @@ class ColorFormatter(logging.Formatter):
         return prefix + " " + log
 
 
-def get_logger(name, level=logging.DEBUG, root=False, log_dir=None):
+def get_logger(
+    name: str,
+    level: int = logging.DEBUG,
+    root: bool = False,
+    log_dir: str | Path | None = None,
+    *,
+    resources: ExitStack | None = None,
+) -> logging.Logger:
     """
     Replaces the standard library logging.getLogger call in order to make some configuration
     for all loggers.
@@ -50,9 +59,22 @@ def get_logger(name, level=logging.DEBUG, root=False, log_dir=None):
     :param root: call only once in the program
     :param log_dir: if root is set to True, this defines the directory where a log file is going
                     to be created that contains all logging output
+    :param resources: own a private logger and its handlers for this run
     :return: the logger object
     """
-    logger = logging.getLogger(name)
+    # Keep a run-local instance out of the global registry. Overlapping
+    # trackers use the same module name but have different destinations.
+    if resources is None:
+        logger = logging.getLogger(name)
+    else:
+        logger = logging.getLoggerClass()(name)
+
+    def attach(handler: logging.Handler) -> None:
+        if resources is not None:
+            resources.callback(handler.close)
+            resources.callback(logger.removeHandler, handler)
+        logger.addHandler(handler)
+
     logger.setLevel(level)
 
     if root:
@@ -62,7 +84,7 @@ def get_logger(name, level=logging.DEBUG, root=False, log_dir=None):
         formatter = ColorFormatter(_colored("[%(asctime)s %(name)s]: ", "green") + "%(message)s",
                                    datefmt="%m/%d %H:%M:%S")
         console_handler.setFormatter(formatter)
-        logger.addHandler(console_handler)
+        attach(console_handler)
         logger.propagate = False # otherwise root logger prints things again
 
         if log_dir is not None:
@@ -70,19 +92,15 @@ def get_logger(name, level=logging.DEBUG, root=False, log_dir=None):
             log_dir = Path(log_dir)
             if not log_dir.exists():
                 logger.info(f"Logging directory {log_dir} does not exist and will be created")
-                log_dir.mkdir(parents=True)
-            timestamp = datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
+                log_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%d-%m-%Y_%H-%M-%S-%f")
             log_file = log_dir / f"{timestamp}.log"
 
-            # open stream and make sure it will be closed
-            stream = log_file.open(mode="w")
-            atexit.register(stream.close)
-
-            formatter = logging.Formatter("[%(asctime)s] %(name)s %(levelname)s: %(message)s",
+            file_formatter = logging.Formatter("[%(asctime)s] %(name)s %(levelname)s: %(message)s",
                                           datefmt="%m/%d %H:%M:%S")
-            file_handler = logging.StreamHandler(stream)
+            file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
+            attach(file_handler)
             file_handler.setLevel(level)
-            file_handler.setFormatter(formatter)
-            logger.addHandler(file_handler)
+            file_handler.setFormatter(file_formatter)
 
     return logger
