@@ -6,7 +6,10 @@
 # is strictly prohibited.
 #
 
+# Modified to scope logging resources to a single tracking run.
+# Based on VHAP (https://github.com/ShenhanQian/VHAP), CC BY-NC-SA 4.0.
 
+from contextlib import closing
 from vhap.config.base import import_module, PhotometricStageConfig, BaseTrackingConfig
 from vhap.model.flame import FlameHead, FlameTexPCA, FlameTexPainted, FlameUvMask
 from vhap.model.lbs import batch_rodrigues
@@ -15,10 +18,9 @@ from vhap.util.mesh import (
     get_obj_content,
     normalize_image_points,
 )
-from vhap.util.log import get_logger
+from vhap.util.tracking_log import TrackingLog
 from vhap.util.visualization import plot_landmarks_2d
 
-from torch.utils.tensorboard import SummaryWriter
 import torch
 import torchvision
 import torch.nn.functional as F
@@ -920,7 +922,7 @@ class FlameTracker:
             self = args[0]
             if self.cfg.async_func:
                 thread = threading.Thread(target=func, args=args, kwargs=kwargs)
-                thread.start()
+                self._tracking_log.start_media(thread)
             else:
                 func(*args, **kwargs)
         return wrapper
@@ -1297,8 +1299,6 @@ class GlobalTracker(FlameTracker):
 
         self.frame_idx = self.cfg.begin_frame_idx
         self.out_dir = out_dir
-        self.tb_writer = SummaryWriter(self.out_dir)
-        
         self.log_interval_scalar = self.cfg.log.interval_scalar
         self.log_interval_media = self.cfg.log.interval_media
 
@@ -1306,8 +1306,20 @@ class GlobalTracker(FlameTracker):
         config_yaml_path.write_text(yaml.dump(cfg), "utf8")
         print(tyro.to_yaml(cfg))
 
-        self.logger = get_logger(__name__, root=True, log_dir=out_dir)
+        self._tracking_log = TrackingLog(__name__, self.out_dir)
+        self.logger = self._tracking_log.logger
+        self.tb_writer = self._tracking_log.writer
+        try:
+            self._initialize_data(cfg)
+        except BaseException:
+            self.close()
+            raise
 
+    def close(self) -> None:
+        self._tracking_log.close()
+        self.tb_writer = None
+
+    def _initialize_data(self, cfg: BaseTrackingConfig) -> None:
         # data
         self.dataset = import_module(cfg.data._target)(
             cfg=cfg.data,
@@ -1390,11 +1402,14 @@ class GlobalTracker(FlameTracker):
         for t in train_tensors:
             t.requires_grad = True
 
-    def optimize(self):
-        """
-        Optimizes flame parameters on all frames of the dataset with random rampling
-        :return:
-        """
+    def optimize(self) -> None:
+        """Run one optimization and finish logging before exporting the head."""
+        if self.tb_writer is None:
+            raise RuntimeError("This tracker has already been closed")
+        with closing(self):
+            self._optimize()
+
+    def _optimize(self) -> None:
         self.global_step = 0
         
         # first initialize frame either from calibration or previous frame
